@@ -665,10 +665,14 @@ the repository it opens. ACP and CLI close sessions before host-owned storage.
   cancellation signals cooperative waits and retains admission/effect ownership
   until physical work exits. A non-cooperative callable can therefore delay
   cancellation; Python threads cannot safely be forcibly terminated.
-  Self-offloading coroutine tools have a known ownership gap: cancelling an
-  `Edit` dispatch can release admission while its nested worker continues.
-  [Issue #33](https://github.com/aitomatic/dana-runtime/issues/33) tracks that
-  deferred fix and the audit of other coroutine resources.
+  Coroutine tools that offload their own work (`Edit`, `Write` and `Read`
+  await `run_blocking`) get the same ownership. Each async dispatch tracks
+  every pool claim started under it. On cancellation, the dispatch signals
+  those claims and holds admission until they exit. This covers repeated
+  cancellation and work started from child tasks. A tool that returns while
+  its own offload still runs, without being cancelled, is not drained. Async
+  subprocesses (`Grep`'s `rg`, `Bash`) are not pool claims and are outside
+  this ownership.
   Root executors close only their owned pool; a direct-call fallback pool lives
   until process exit. Pool close atomically stops submission and snapshots live
   claims from both async `run` and legacy `run_sync`, signals every claim before

@@ -46,6 +46,12 @@ worker thread for a long timeout either. A dispatch that offloads binds a
 :class:`PhysicalWorkClaim`: the pool marks ``done`` when the call returns, and
 dispatch asks cooperative callables to stop waiting by setting ``cancel``.
 
+The same holds for offloads a coroutine tool starts itself: ``Edit`` awaits
+``run_blocking`` for its read-modify-write. Cancelling that await does not stop
+the worker, so dispatch tracks every claim started under it
+(:func:`track_dispatch_physical_work`) and a cancelled dispatch drains them
+(:func:`drain_dispatch_physical_work`) before it gives up its permit.
+
 The pool itself also has to account for every physical call, not only the ones a
 dispatch happens to watch. Each call started through the async
 :meth:`BlockingIOPool.run` or the legacy :meth:`BlockingIOPool.run_sync` is
@@ -217,6 +223,67 @@ async def drain_physical_work(claim: PhysicalWorkClaim | None, timeout: float | 
             return await claim.drain(remaining)
         except asyncio.CancelledError:
             continue
+
+
+class DispatchPhysicalWork:
+    """The claims of every offload started while one dispatch runs.
+
+    That includes offloads a coroutine tool issues itself (``Edit`` awaits
+    ``run_blocking``). Settled claims are dropped on each add, so a tool that
+    offloads many times keeps this bounded by its live work, not its history.
+    The lock matters because the binding travels into worker threads with the
+    copied context, so a nested loop there could add concurrently.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._claims: list[PhysicalWorkClaim] = []
+
+    def add(self, claim: PhysicalWorkClaim) -> None:
+        with self._lock:
+            self._claims = [live for live in self._claims if not live.finished]
+            self._claims.append(claim)
+
+    def unfinished(self) -> list[PhysicalWorkClaim]:
+        with self._lock:
+            return [claim for claim in self._claims if not claim.finished]
+
+
+#: Bound per dispatch by :func:`track_dispatch_physical_work`. The pool adds to the
+#: bound object and never rebinds it, so tasks the tool spawns
+#: (``asyncio.gather``) copy the binding and report into the same owner.
+_dispatch_work: contextvars.ContextVar[DispatchPhysicalWork | None] = contextvars.ContextVar("dana_dispatch_work", default=None)
+
+
+@contextlib.contextmanager
+def track_dispatch_physical_work() -> Iterator[DispatchPhysicalWork]:
+    """Collect the claims of every offload started inside this scope.
+
+    Cancelling a coroutine tool stops the await, not the worker thread it started.
+    The owning dispatch therefore needs the claims of that nested work to keep its
+    admission permit until :func:`drain_dispatch_physical_work` saw it return.
+    """
+    owned = DispatchPhysicalWork()
+    token = _dispatch_work.set(owned)
+    try:
+        yield owned
+    finally:
+        _dispatch_work.reset(token)
+
+
+async def drain_dispatch_physical_work(owned: DispatchPhysicalWork) -> None:
+    """Ask every unfinished nested claim to stop, then wait until each returned.
+
+    Used by a cancelled dispatch before it releases its permit. Repeated
+    cancellation cannot cut the wait short (see :func:`drain_physical_work`), and
+    the claims are re-read after each pass because a tool's leftover task can
+    still start an offload while the first ones drain.
+    """
+    while pending := owned.unfinished():
+        for claim in pending:
+            claim.request_cancel()
+        for claim in pending:
+            await drain_physical_work(claim, timeout=None)
 
 
 def current_physical_work() -> PhysicalWorkClaim | None:
@@ -455,6 +522,9 @@ class BlockingIOPool:
             handle.settle()
             raise
         self._watch_dropped(handle, concurrent)
+        owner = _dispatch_work.get()
+        if owner is not None:
+            owner.add(handle)
         return await asyncio.wrap_future(concurrent, loop=loop)
 
     def run_sync(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -637,7 +707,9 @@ async def run_blocking(
     (:meth:`PhysicalWorkClaim.request_cancel`) and observe when the physical work
     actually returned (:meth:`PhysicalWorkClaim.drain`) before releasing the
     admission permit. A resource's own nested ``run_blocking`` call passes no
-    claim, so it is never conflated with the dispatch permit's lifetime.
+    claim; it gets an internal one, which the pool still records for the dispatch
+    running it (:func:`track_dispatch_physical_work`), so cancelling that dispatch
+    keeps its permit until this worker returned too.
     """
     pool = _bound_pool.get()
     if pool is None:
