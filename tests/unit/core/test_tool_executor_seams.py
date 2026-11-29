@@ -35,6 +35,7 @@ from dana.core.tool.offload import (
     current_blocking_io_pool,
     current_physical_work,
     get_default_blocking_io_pool,
+    run_blocking,
     use_blocking_io_pool,
 )
 from dana.core.tool.tool_executor import ToolExecutor
@@ -1248,6 +1249,275 @@ class TestOffloadEligibilityAndOwnership:
         await executor.execute_tools_async(object(), [{"function": "Inline", "arguments": {}, "tool_call_id": "i"}])
         assert observed == [None], "an inline call must not see a claim it does not own"
         executor.close()
+
+
+async def _await_until(predicate, message: str, timeout: float = 5.0) -> None:
+    """Yield to the loop until ``predicate()`` holds; fail after ``timeout``.
+
+    Only an upper bound: the condition is observed as soon as it holds, so no
+    assertion depends on how long anything took.
+    """
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        await asyncio.sleep(0.005)
+
+
+async def _settle(executor: ToolExecutor, tasks: list[asyncio.Task], *releases: threading.Event) -> None:
+    """Release every gate, finish every task and join the executor's workers."""
+    for release in releases:
+        release.set()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
+    await executor.aclose(wait_for_offload=True)
+
+
+async def _await_cancel_delivered(task: asyncio.Task, claim_of) -> None:
+    """Wait until a cancelled dispatch either unwound or asked its worker to stop.
+
+    Unfixed dispatch unwinds (``task.done()``); a dispatch that owns its nested
+    work instead asks the worker's claim to stop waiting. Either is proof the
+    cancellation was delivered, so the following assertions are not racing it.
+    """
+
+    def delivered() -> bool:
+        claim = claim_of()
+        return task.done() or (claim is not None and claim.cancel.is_set())
+
+    await _await_until(delivered, "the cancellation never reached the dispatch")
+
+
+async def _yield_loop(times: int = 20) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+def _edit_call(path: pathlib.Path, old: str, new: str, call_id: str) -> list[dict]:
+    return [{"function": "Edit", "arguments": {"file_path": str(path), "old_string": old, "new_string": new}, "tool_call_id": call_id}]
+
+
+#: Distinct worker-thread prefix so the join check sees only this executor's pool.
+NESTED_EDIT_POOL = "nested-edit-io"
+
+
+class TestNestedOffloadOwnership:
+    """A coroutine tool that offloads its own blocking body (``Edit`` awaits
+    ``run_blocking``) must keep its dispatch's admission permit until that
+    worker really returned, through cancellation and repeated cancellation."""
+
+    @staticmethod
+    def _gated_edit_executor(tmp_path: pathlib.Path):
+        first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+        first.write_text("alpha\n")
+        second.write_text("beta\n")
+        edit_res = FileEditResource(resource_id="edit", base_path=str(tmp_path))
+        controller = AdmissionController(leaf_limit=1)
+        executor = ToolExecutor(
+            admission=controller,
+            tool_name_registry_getter=lambda: {"Edit": (edit_res, "edit")},
+            offload_pool=BlockingIOPool(name=NESTED_EDIT_POOL),
+        )
+        gate = SimpleNamespace(
+            entered=threading.Event(),
+            release=threading.Event(),
+            exited=threading.Event(),
+            claim=None,
+            follower_saw_first_exited=[],
+        )
+        original = edit_res._edit_blocking
+
+        def gated(resolved_path, *args):
+            if resolved_path.name != first.name:
+                gate.follower_saw_first_exited.append(gate.exited.is_set())
+                return original(resolved_path, *args)
+            gate.claim = current_physical_work()
+            gate.entered.set()
+            try:
+                assert gate.release.wait(15), "the test never released the first worker"
+                return original(resolved_path, *args)
+            finally:
+                gate.exited.set()
+
+        edit_res._edit_blocking = gated
+        return executor, controller, gate, first, second
+
+    @pytest.mark.asyncio
+    async def test_cancelled_edit_keeps_its_permit_until_its_worker_exits(self, tmp_path):
+        executor, controller, gate, first, second = self._gated_edit_executor(tmp_path)
+        agent = object()
+        owner = asyncio.create_task(executor.execute_tools_async(agent, _edit_call(first, "alpha", "ALPHA", "first")))
+        tasks = [owner]
+        try:
+            assert await asyncio.to_thread(gate.entered.wait, 5), "the first Edit never reached its worker"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1
+            follower = asyncio.create_task(executor.execute_tools_async(agent, _edit_call(second, "beta", "BETA", "second")))
+            tasks.append(follower)
+            await _await_until(lambda: controller.snapshot()["leaf"]["peak_waiters"] >= 1, "the second Edit never queued")
+
+            owner.cancel()
+            await _await_cancel_delivered(owner, lambda: gate.claim)
+            assert not owner.done(), "a cancelled Edit returned while its worker was still running"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1, "the cancelled Edit gave up its permit early"
+            assert not follower.done(), "the second Edit ran inside the first Edit's admission slot"
+
+            owner.cancel()
+            await _yield_loop()
+            assert not owner.done(), "re-cancellation abandoned the nested physical claim"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1
+            assert gate.follower_saw_first_exited == [], "the second Edit's worker started before the first one exited"
+            assert first.read_text() == "alpha\n" and second.read_text() == "beta\n"
+
+            gate.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(owner), 5)
+            results = await asyncio.wait_for(follower, 5)
+            assert results[0]["success"] is True
+            assert gate.follower_saw_first_exited == [True], "the second Edit overlapped the first worker"
+            # A thread cannot be interrupted: the first worker's write still lands.
+            assert first.read_text() == "ALPHA\n" and second.read_text() == "BETA\n"
+            assert controller.snapshot()["leaf"]["in_flight"] == 0
+            assert not executor._offload_pool._claims, "a nested physical claim leaked"
+            await executor.aclose(wait_for_offload=True)
+            assert not [t for t in threading.enumerate() if t.name.startswith(NESTED_EDIT_POOL)], "an owned worker was not joined"
+        finally:
+            await _settle(executor, tasks, gate.release)
+
+    @pytest.mark.asyncio
+    async def test_cancel_while_queued_for_admission_starts_no_worker(self, tmp_path):
+        executor, controller, gate, first, second = self._gated_edit_executor(tmp_path)
+        agent = object()
+        owner = asyncio.create_task(executor.execute_tools_async(agent, _edit_call(first, "alpha", "ALPHA", "first")))
+        tasks = [owner]
+        try:
+            assert await asyncio.to_thread(gate.entered.wait, 5)
+            queued = asyncio.create_task(executor.execute_tools_async(agent, _edit_call(second, "beta", "BETA", "second")))
+            tasks.append(queued)
+            await _await_until(lambda: controller.snapshot()["leaf"]["peak_waiters"] >= 1, "the second Edit never queued")
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(queued), 5)
+            assert gate.follower_saw_first_exited == [], "a call cancelled in the admission queue started a worker"
+            assert second.read_text() == "beta\n"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1, "the queued cancellation disturbed the owner's permit"
+
+            gate.release.set()
+            results = await asyncio.wait_for(owner, 5)
+            assert results[0]["success"] is True
+            assert controller.snapshot()["leaf"]["in_flight"] == 0
+            assert not executor._offload_pool._claims
+        finally:
+            await _settle(executor, tasks, gate.release)
+
+    @staticmethod
+    def _catalog_executor(adapter) -> tuple[ToolExecutor, AdmissionController]:
+        controller = AdmissionController(leaf_limit=1)
+        executor = ToolExecutor(admission=controller, tool_catalog=ToolCatalog([ToolCatalogEntry(ToolIdentity("Nested"), {}, adapter)]))
+        return executor, controller
+
+    @pytest.mark.asyncio
+    async def test_worker_failure_after_cancellation_settles_the_permit(self):
+        entered, release = threading.Event(), threading.Event()
+        claims: list = []
+
+        def failing_body():
+            claims.append(current_physical_work())
+            entered.set()
+            assert release.wait(15)
+            raise RuntimeError("disk vanished")
+
+        async def adapter(arguments):
+            return await run_blocking(failing_body)
+
+        executor, controller = self._catalog_executor(adapter)
+        owner = asyncio.create_task(executor.execute_tools_async(object(), [{"function": "Nested", "arguments": {}, "tool_call_id": "n"}]))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            owner.cancel()
+            await _await_cancel_delivered(owner, lambda: claims[0])
+            assert not owner.done(), "the dispatch returned while its failing worker was still running"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(owner), 5)
+            assert controller.snapshot()["leaf"]["in_flight"] == 0
+            assert not executor._offload_pool._claims, "a failed worker left its claim registered"
+        finally:
+            await _settle(executor, [owner], release)
+
+    @pytest.mark.asyncio
+    async def test_every_nested_offload_is_drained_before_release(self):
+        entered = [threading.Event(), threading.Event()]
+        releases = [threading.Event(), threading.Event()]
+
+        claims: list = []
+
+        def body(index):
+            claims.append(current_physical_work())
+            entered[index].set()
+            assert releases[index].wait(15)
+            return index
+
+        async def adapter(arguments):
+            return await asyncio.gather(run_blocking(body, 0), run_blocking(body, 1))
+
+        executor, controller = self._catalog_executor(adapter)
+        owner = asyncio.create_task(executor.execute_tools_async(object(), [{"function": "Nested", "arguments": {}, "tool_call_id": "n"}]))
+        try:
+            assert all([await asyncio.to_thread(event.wait, 5) for event in entered])
+            owner.cancel()
+            await _await_cancel_delivered(owner, lambda: claims[0])
+            releases[0].set()
+            await _await_until(lambda: len(executor._offload_pool._claims) == 1, "the first nested worker never returned")
+            await _yield_loop()
+            assert not owner.done(), "the dispatch released while one of its nested workers was still running"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1
+            releases[1].set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(owner), 5)
+            assert controller.snapshot()["leaf"]["in_flight"] == 0
+            assert not executor._offload_pool._claims
+        finally:
+            await _settle(executor, [owner], *releases)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_write_keeps_its_permit_until_its_worker_exits(self, tmp_path):
+        """The ownership lives in dispatch, so another nesting tool gets it too."""
+        edit_res = FileEditResource(resource_id="edit", base_path=str(tmp_path))
+        controller = AdmissionController(leaf_limit=1)
+        executor = ToolExecutor(admission=controller, tool_name_registry_getter=lambda: {"Write": (edit_res, "write")})
+        entered, release = threading.Event(), threading.Event()
+        claims: list = []
+        original = edit_res._write_blocking
+
+        def gated(resolved_path, content):
+            claims.append(current_physical_work())
+            entered.set()
+            assert release.wait(15)
+            return original(resolved_path, content)
+
+        edit_res._write_blocking = gated
+        target = tmp_path / "new.txt"
+        owner = asyncio.create_task(
+            executor.execute_tools_async(
+                object(), [{"function": "Write", "arguments": {"file_path": str(target), "content": "one"}, "tool_call_id": "w"}]
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            owner.cancel()
+            await _await_cancel_delivered(owner, lambda: claims[0])
+            assert not owner.done(), "a cancelled Write returned while its worker was still running"
+            assert controller.snapshot()["leaf"]["in_flight"] == 1
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(owner), 5)
+            assert target.read_text() == "one"
+            assert controller.snapshot()["leaf"]["in_flight"] == 0
+            assert not executor._offload_pool._claims
+        finally:
+            await _settle(executor, [owner], release)
 
 
 class TestAdmissionLoopRetention:

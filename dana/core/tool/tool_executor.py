@@ -31,10 +31,12 @@ from dana.core.tool.offload import (
     BlockingIOPool,
     PhysicalWorkClaim,
     bound_blocking_io_pool,
+    drain_dispatch_physical_work,
     drain_physical_work,
     is_blocking_io,
     is_loop_affine,
     run_blocking,
+    track_dispatch_physical_work,
     use_blocking_io_pool,
 )
 from dana.core.tool.tool_executor_helpers import (
@@ -1136,23 +1138,30 @@ class ToolExecutor:
                 if before_reason is not None:
                     result = create_tool_error("policy_block", function_name, before_reason)
                 elif propagate is None:
-                    try:
-                        result = await self._dispatch_single_call_async(
-                            agent, function_name, arguments, tool_call_id=tool_call_id, admission_kind=kind
-                        )
-                    except asyncio.CancelledError as exc:
-                        # Cancelled *during* dispatch. The tool may already have
-                        # committed part of its effect and no acknowledgement was
-                        # observed, so the truthful disposition is effect-unknown (never
-                        # auto-retry, ADR-011) — not a fabricated "cancelled".
-                        result = _cancel_marker(effect_unknown=True)
-                        propagate = exc
-                    except Exception as exc:
-                        result = create_tool_error(
-                            "execution_error",
-                            function_name,
-                            f"Error executing call {function_name}: {exc}\n{traceback.format_exc()}",
-                        )
+                    with track_dispatch_physical_work() as nested_work:
+                        try:
+                            result = await self._dispatch_single_call_async(
+                                agent, function_name, arguments, tool_call_id=tool_call_id, admission_kind=kind
+                            )
+                        except asyncio.CancelledError as exc:
+                            # Cancelled *during* dispatch. The tool may already have
+                            # committed part of its effect and no acknowledgement was
+                            # observed, so the truthful disposition is effect-unknown (never
+                            # auto-retry, ADR-011) — not a fabricated "cancelled".
+                            #
+                            # A coroutine tool's own offloads (Edit awaits run_blocking)
+                            # keep running on their threads after the await is cancelled.
+                            # Hold the permit until they returned, or a queued call would
+                            # run alongside a worker that is still writing.
+                            await drain_dispatch_physical_work(nested_work)
+                            result = _cancel_marker(effect_unknown=True)
+                            propagate = exc
+                        except Exception as exc:
+                            result = create_tool_error(
+                                "execution_error",
+                                function_name,
+                                f"Error executing call {function_name}: {exc}\n{traceback.format_exc()}",
+                            )
             finally:
                 permit.release()
 

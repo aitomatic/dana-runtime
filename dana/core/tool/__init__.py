@@ -14,12 +14,14 @@ from dana.core.tool.native_catalog import build_native_tool_catalog, native_effe
 from dana.core.tool.offload import (
     BlockingIOPool,
     BlockingIOShutdown,
+    DispatchPhysicalWork,
     bind_blocking_io_pool,
     blocking_io,
     blocking_io_max_workers,
     bound_blocking_io_pool,
     current_blocking_io_pool,
     current_physical_work,
+    drain_dispatch_physical_work,
     drain_physical_work,
     get_default_blocking_io_pool,
     is_blocking_io,
@@ -29,6 +31,7 @@ from dana.core.tool.offload import (
     run_blocking,
     run_blocking_sync,
     shutdown_default_blocking_io_executor,
+    track_dispatch_physical_work,
     use_blocking_io_pool,
 )
 from dana.core.tool.tool_executor import ToolExecutor
@@ -40,6 +43,7 @@ __all__ = [
     "AdmissionController",
     "BlockingIOPool",
     "BlockingIOShutdown",
+    "DispatchPhysicalWork",
     "EffectProfile",
     "ToolCatalog",
     "ToolCatalogEntry",
@@ -55,6 +59,7 @@ __all__ = [
     "check_collision",
     "current_blocking_io_pool",
     "current_physical_work",
+    "drain_dispatch_physical_work",
     "drain_physical_work",
     "generate_tool_schemas",
     "get_default_admission_controller",
@@ -69,5 +74,6 @@ __all__ = [
     "run_blocking",
     "run_blocking_sync",
     "shutdown_default_blocking_io_executor",
+    "track_dispatch_physical_work",
     "use_blocking_io_pool",
 ]
