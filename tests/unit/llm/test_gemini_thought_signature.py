@@ -17,6 +17,8 @@ import pytest
 from dana.common.llm.types import LLMMessage
 from dana.core.agent.star_agent_streaming import stream_tool_call_to_native
 from dana.core.llm.response_parser import _to_tool_call_dicts
+from dana.core.timeline.compressed_timeline import CompressedTimeline
+from dana.core.timeline.native_message import NativeToolCall
 from dana.core.timeline.timeline import Timeline, TimelineEntry, TimelineEntryType
 
 
@@ -136,3 +138,40 @@ async def test_call_without_signature_adds_nothing(provider):
 
     assert "thought_signature" not in tool_calls[0]
     assert _replayed_call_parts(provider, tool_calls)[0].thought_signature is None
+
+
+async def _signed_tool_call_dicts(provider):
+    provider.client.aio.models.generate_content = AsyncMock(
+        return_value=_response([_call_part("get_tool_status", {"tool_id": "ETCH-01"}, SIGNATURE)])
+    )
+    response = await provider.chat([LLMMessage(role="user", content="Is ETCH-01 up?")])
+    return _to_tool_call_dicts(response.tool_calls)
+
+
+@pytest.mark.asyncio
+async def test_signature_survives_the_compressed_timeline_agents_prompt_from(provider):
+    """STARAgent builds its prompt from a CompressedTimeline, which re-encodes calls as NativeToolCall."""
+    tool_calls = await _signed_tool_call_dicts(provider)
+    timeline = CompressedTimeline()
+    timeline.add_entry(TimelineEntry(entry_type=TimelineEntryType.USER_MESSAGE, content="Is ETCH-01 up?"))
+    timeline.add_entry(TimelineEntry(entry_type=TimelineEntryType.TOOL_CALL, content="", tool_calls=tool_calls))
+    timeline.add_entry(
+        TimelineEntry(
+            entry_type=TimelineEntryType.RESOURCE_RESULT,
+            content=json.dumps({"state": "UP"}),
+            tool_call_id=tool_calls[0]["tool_call_id"],
+        )
+    )
+
+    _, contents = provider.prepare_messages(timeline.to_llm_messages())
+
+    call_parts = [p for c in contents if c.role == "model" for p in c.parts if p.function_call]
+    assert [p.thought_signature for p in call_parts] == [SIGNATURE]
+
+
+def test_native_tool_call_round_trip_keeps_the_signature():
+    encoded = "AG9wYXF1ZQ=="
+    call = NativeToolCall.from_dict({"tool_call_id": "c1", "function": "get_tool_status", "arguments": {}, "thought_signature": encoded})
+
+    assert NativeToolCall.from_dict(json.loads(json.dumps(call.to_dict()))).thought_signature == encoded
+    assert "thought_signature" not in NativeToolCall(id="c2", name="t", arguments={}).to_dict()

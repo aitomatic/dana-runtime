@@ -42,19 +42,25 @@ class NativeToolCall:
         id: Unique identifier for this tool call (used to link with tool results)
         name: Name of the tool/function being called
         arguments: JSON-serializable arguments passed to the tool
+        thought_signature: Opaque base64 provider state (Gemini) that must be
+            sent back with this call on the next request; None for other providers
     """
 
     id: str
     name: str
     arguments: dict[str, Any]
+    thought_signature: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary for JSON persistence."""
-        return {
+        result: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "arguments": self.arguments,
         }
+        if self.thought_signature:
+            result["thought_signature"] = self.thought_signature
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NativeToolCall:
@@ -71,10 +77,12 @@ class NativeToolCall:
                 arguments = json.loads(arguments)
             except json.JSONDecodeError:
                 arguments = {"raw": arguments}
+        signature = data.get("thought_signature")
         return cls(
             id=data["id"] if "id" in data else data["tool_call_id"],
             name=name,
             arguments=arguments or {},
+            thought_signature=signature if isinstance(signature, str) and signature else None,
         )
 
 
