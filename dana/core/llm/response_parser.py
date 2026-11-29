@@ -150,6 +150,10 @@ def _to_tool_call_dicts(llm_tool_calls: list) -> list[dict[str, Any]]:
             call_dict = {"function": function_name, "arguments": arguments}
             if tool_call_id:
                 call_dict["tool_call_id"] = tool_call_id
+            # Opaque provider state (Gemini) that must be sent back with this call.
+            thought_signature = getattr(llm_tool_call, "thought_signature", None)
+            if isinstance(thought_signature, str) and thought_signature:
+                call_dict["thought_signature"] = thought_signature
             tool_call_dicts.append(call_dict)
         except Exception:
             continue

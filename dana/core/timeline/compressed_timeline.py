@@ -887,7 +887,15 @@ class CompressedTimeline(CompressionMixin, TimelineSerializerMixin, Timeline):
                             except json.JSONDecodeError:
                                 tc_args = {"raw": tc_args}
 
-                    tool_calls.append(NativeToolCall(id=tc_id, name=tc_name, arguments=tc_args))
+                    signature = tc.get("thought_signature") if isinstance(tc, dict) else getattr(tc, "thought_signature", None)
+                    tool_calls.append(
+                        NativeToolCall(
+                            id=tc_id,
+                            name=tc_name,
+                            arguments=tc_args,
+                            thought_signature=signature if isinstance(signature, str) and signature else None,
+                        )
+                    )
         elif (
             entry_type_value
             in (

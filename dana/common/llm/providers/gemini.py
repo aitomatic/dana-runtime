@@ -4,6 +4,7 @@ Gemini Provider Implementation
 Uses the google-genai SDK async client for Google Gemini models.
 """
 
+import base64
 import json
 import uuid
 
@@ -44,6 +45,23 @@ def _canonical_to_gemini_part(block: dict) -> genai_types.Part:
     raw_bytes = file_path.read_bytes()
     media_type = block.get("media_type", "application/octet-stream")
     return genai_types.Part.from_bytes(data=raw_bytes, mime_type=media_type)
+
+
+def _encode_thought_signature(part) -> str | None:
+    """Return a Part's thought signature as base64 text, or None when it has none.
+
+    Gemini 3.x attaches an opaque signature to each functionCall part and rejects
+    the next request unless the same bytes come back on that part. Tool-call dicts
+    are persisted as JSON in the timeline, so the bytes travel as base64.
+    """
+    signature = getattr(part, "thought_signature", None)
+    if isinstance(signature, bytes) and signature:
+        return base64.b64encode(signature).decode("ascii")
+    return None
+
+
+def _decode_thought_signature(value) -> bytes | None:
+    return base64.b64decode(value) if isinstance(value, str) and value else None
 
 
 class GeminiProvider(LLMProvider):
@@ -142,7 +160,8 @@ class GeminiProvider(LLMProvider):
                                 function_call=genai_types.FunctionCall(
                                     name=tc_name,
                                     args=tc_args,
-                                )
+                                ),
+                                thought_signature=_decode_thought_signature(tc.get("thought_signature")),
                             )
                         )
                 if parts:
@@ -228,7 +247,7 @@ class GeminiProvider(LLMProvider):
                     elif part.function_call:
                         if tool_calls is None:
                             tool_calls = []
-                        tool_calls.append(self._part_to_tool_call(part.function_call))
+                        tool_calls.append(self._part_to_tool_call(part.function_call, _encode_thought_signature(part)))
 
             usage = self._usage_dict(response.usage_metadata)
 
@@ -313,6 +332,9 @@ class GeminiProvider(LLMProvider):
                             "name": part.function_call.name,
                             "input": dict(part.function_call.args) if part.function_call.args else {},
                         }
+                        signature = _encode_thought_signature(part)
+                        if signature:
+                            tool_call["thought_signature"] = signature
                         tool_calls.append(tool_call)
                         yield LLMStreamChunk(type="tool_use", tool_call=tool_call)
 
@@ -434,17 +456,19 @@ class GeminiProvider(LLMProvider):
         return ""
 
     @staticmethod
-    def _part_to_tool_call(function_call):
+    def _part_to_tool_call(function_call, thought_signature: str | None = None):
         """Convert a Gemini FunctionCall part to an object compatible with LLMResponse.
 
         Returns an object with .id and .function.name/.function.arguments attributes,
-        matching the OpenAI SDK ToolCall shape that consumers expect.
+        matching the OpenAI SDK ToolCall shape that consumers expect, plus the
+        part's base64 ``thought_signature`` for replay on the next request.
         """
         return type(
             "ToolCall",
             (),
             {
                 "id": str(uuid.uuid4()),
+                "thought_signature": thought_signature,
                 "function": type(
                     "Function",
                     (),
