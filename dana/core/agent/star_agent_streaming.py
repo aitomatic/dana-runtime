@@ -8,6 +8,7 @@ aquery_text_stream(). Mixed into STARAgent so all methods retain self access.
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+import json
 
 import structlog
 
@@ -19,6 +20,26 @@ from ..timeline.timeline import Timeline
 
 
 logger = structlog.get_logger()
+
+
+def stream_tool_call_to_native(tc: dict):
+    """Rebuild a streamed ``tool_use`` dict as the OpenAI-shaped ToolCall that parse_response reads."""
+    return type(
+        "ToolCall",
+        (),
+        {
+            "id": tc["id"],
+            "thought_signature": tc.get("thought_signature"),
+            "function": type(
+                "Function",
+                (),
+                {
+                    "name": tc["name"],
+                    "arguments": json.dumps(tc["input"]) if isinstance(tc["input"], dict) else tc["input"],
+                },
+            )(),
+        },
+    )()
 
 
 class STARAgentStreamingMixin:
@@ -61,8 +82,6 @@ class STARAgentStreamingMixin:
         Yields:
             StreamEvent: TEXT_DELTA, TOOL_CALL_START, THINKING events.
         """
-        import json
-
         from dana.common.llm.types import LLMResponse, ProviderError
 
         trace_percepts = trace_percepts or {}
@@ -148,28 +167,7 @@ class STARAgentStreamingMixin:
         # what the host already saw); the terminal carrier only fills fields the
         # deltas cannot express. Legacy providers that emit no carrier leave every
         # value at its pre-existing delta-derived default.
-        streamed_tool_calls = (
-            [
-                type(
-                    "ToolCall",
-                    (),
-                    {
-                        "id": tc["id"],
-                        "function": type(
-                            "Function",
-                            (),
-                            {
-                                "name": tc["name"],
-                                "arguments": json.dumps(tc["input"]) if isinstance(tc["input"], dict) else tc["input"],
-                            },
-                        )(),
-                    },
-                )()
-                for tc in tool_calls_from_stream
-            ]
-            if tool_calls_from_stream
-            else None
-        )
+        streamed_tool_calls = [stream_tool_call_to_native(tc) for tc in tool_calls_from_stream] if tool_calls_from_stream else None
         resolved_tool_calls = streamed_tool_calls or (terminal_response.tool_calls if terminal_response else None)
 
         synthetic_response = LLMResponse(
